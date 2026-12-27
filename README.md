@@ -1,117 +1,85 @@
 # MusicTime
 
-MusicTime is a VGM music player for the Picocomputer RP6502 platform, focused on
-OPL2 (YM3812) playback with a fast in-device file browser.
+An OPL2 (YM3812) music player for the [Picocomputer 6502](https://picocomputer.github.io/). It plays `.vgm` files from a USB drive, with a file browser, and shows the notes
+on a piano as they sound.
 
-## Features
+![MusicTime playing a track](images/screenshot.png)
 
-- OPL2 VGM playback on RP6502
-- File browser with paging and key-hold auto-repeat navigation
-- GD3 metadata display (title + author)
-- Loop mode toggle (`VGMTagLoop`) that is global and persists across tracks
-- Track navigation controls (restart/prev/next)
-- Seek forward/backward while keeping audio stable
-- Ignores macOS `._` resource-fork files in directory listings
+- **Notes** rise from the keys, in a colour for each of the OPL2's nine voices, with meters and the notes' names beside the list. In rhythm mode the last three are
+  the drums: `BD` bass drum, `SD` snare and hi-hat, `TT` tom and cymbal.
+- **The title**, game, year and author come from the file's GD3 tag.
+- **The progress bar** has another colour from the track's loop point on.
+- **Tracks follow each other** within a folder, also while you look around in others. What an OPL2 can't play is skipped.
 
 ## Controls
 
-### Keyboard
+| Key | Gamepad | |
+|---|---|---|
+| Up, Down | D-pad | Move in the list. Hold to repeat |
+| PgUp, PgDn, or Shift+Up, Shift+Down | L2, R2 | A page |
+| Home, End | | First, last |
+| Enter | A | Play the track, open the folder |
+| Backspace | B | The folder above |
+| Space | Start | Pause, go on. After a stop: play again |
+| Left | D-pad left | To the track's start; within its first 2 seconds, to the track before |
+| Right | D-pad right | The next track |
+| F, R | R1, L1 | Forward, back by 5 seconds. Hold to repeat |
+| L | X | Loop: a track with a loop point repeats from there, for ever |
+| H | Y | Shuffle: each track once before any comes again |
+| S | Select | Stop |
+| Q, Esc | Home | Quit |
 
-- `Up` / `Down`: Move selection
-- `PageUp` / `PageDown` (or `Shift+Up` / `Shift+Down`): Page up/down
-- `Enter`: Select/open
-- `Backspace`: Go to parent directory
-- `Left`: Restart current track
-- `Left` (double-press): Previous track
-- `Right`: Next track
-- `Space`: Play/Pause
-- `S`: Stop
-- `L`: Toggle `VGMTagLoop` on/off
-- `H`: Toggle shuffle on/off
-- `F`: Seek forward
-- `R`: Seek backward
-- `Q` or `Esc`: Quit
+`LOOP` at the top is dim while it's on for a track that has no loop point.
 
-### Command-line arguments
+## Command line
 
-MusicTime starts the file browser in the current working directory. Optional flags:
+    MusicTime [-p] [-s] [folder or file.vgm]
 
-- `-p`: start playing the first track in the directory immediately
-- `-s`: enable shuffle at startup
-- `-ps` (or `-sp`): both — start playing a random track immediately
+It starts in the current folder, or the one that's given; a file is played right away.
 
-Example: from a directory of `.vgm` files on the RP6502, run `MusicTime -ps` to launch straight into shuffle playback.
+- `-p`: play the first track
+- `-s`: shuffle
+- `-ps`: play a random one, and go on shuffled. Made for NFC cards.
 
-### Gamepad (active pad)
+## Files
 
-- D-Pad Up/Down: Move selection
-- `A`: Select/open
-- `B`: Back/parent
-- `Start`: Play/Pause
-- `Select`: Stop
-- `L1` / `R1`: Seek backward/forward
-- `Home`: Quit
-
-## Supported VGM Data
-
-MusicTime currently supports a practical OPL2-focused subset of VGM commands.
-
-### Implemented playback commands
-
-- `0x5A`: YM3812 write
-- `0x61`: Wait n samples
-- `0x62`: Wait 735 samples (60 Hz)
-- `0x63`: Wait 882 samples (50 Hz)
-- `0x70` to `0x7F`: Short waits
-- `0x66`: End of data (loop to tag if `VGMTagLoop` is on and a loop tag exists)
-
-### Parsed/skipped safely
-
-- `0x67`: Data block (skipped)
-- `0x4F`, `0x50`: 1-byte payload commands (skipped)
-- `0x51`, `0x52`, `0x53`, `0x54`, `0x55`, `0x58`, `0x59`: 2-byte payload commands (skipped)
-- `0xE0`: 4-byte payload command (skipped)
-
-### Metadata support
-
-- GD3 tag parsing for English title and author
-- UTF-16 LE GD3 strings are converted to ASCII for display
-
-### Notes
-
-- Input files should be `.vgm` (not compressed `.vgz`)
-- Unsupported commands are ignored with a warning status line when encountered
-- Browser/file loading uses fixed-size internal buffers: filenames longer than 64 characters or full paths longer than 256 characters may be truncated and then fail to open correctly
-- For better compatibility, keep `.vgm` basenames short; the included `tools/vgz_clean.sh` script caps cleaned names to 60 characters before the `.vgm` extension
+- `.vgm` for the YM3812 (OPL2), YM3526 (OPL) or Y8950, the last without its samples. Of two chips, the first is played. Not for the OPL3 or other chips.
+- **`.vgz` must be unpacked first**: that's gzip. Many packs from [vgmrips.net](https://vgmrips.net) are full of it. `tools/vgz_clean.sh` does it for the current folder and all in it.
+  It **deletes the `.vgz` files** and gives files and folders simpler names, so run it on a copy.
+- The list shows up to 512 names of a folder.
 
 ## Build
 
-This project uses CMake + LLVM-MOS SDK for `rp6502`.
-
-From project root:
+With the [SDK](https://picocomputer.github.io/sdk.html)'s llvm-mos, CMake 3.28 or newer, and Python 3:
 
 ```sh
-cmake --preset default
-cmake --build --preset default
+cmake --preset llvm-mos/Release
+cmake --build --preset llvm-mos/Release
 ```
 
-Output ROM:
-
-- `build/target-native/MusicTime.rp6502`
-
-## Upload
-
-Use the included RP6502 utility:
+That makes `build/llvm-mos/release/MusicTime/MusicTime.rp6502`, and puts an emulator beside it:
 
 ```sh
-python3 ./tools/rp6502.py upload build/target-native/MusicTime.rp6502
+cd build/llvm-mos/release/MusicTime
+./rp6502-emu MusicTime.rp6502 -- -p /path/to/music
 ```
 
-## Project Structure
+To run it on a Picocomputer, or to copy it there:
 
-- `src/main.c`: App loop, transport/state logic, rendering orchestration
-- `src/browser.c`: Directory browsing and selection/navigation logic
-- `src/vgm.c`: VGM stream parser/decoder
-- `src/opl.c`: OPL2 hardware writes and mute/shadow behavior
-- `src/input.c`: Keyboard/gamepad mapping and action gating
-- `src/ui.c`: Text-mode UI renderer
+```sh
+python3 tools/rp6502.py run build/llvm-mos/release/MusicTime/MusicTime.rp6502
+python3 tools/rp6502.py upload build/llvm-mos/release/MusicTime/MusicTime.rp6502
+```
+
+`python3 tests/run.py` runs the tests. `-DUSE_NATIVE_OPL2=OFF` builds for the FPGA sound card.
+
+CLAUDE.md describes how it works inside.
+
+## License
+
+MusicTime is free software under the [GNU General Public License, version 3](LICENSE).
+
+These parts have licenses of their own:
+
+- The titles' font is [Barlow](https://github.com/jpt/barlow), by the Barlow Project Authors: SIL Open Font License (`images/OFL.txt`).
+- The small font and the SDK's files in `tools/` are the [Picocomputer](https://github.com/picocomputer/rp6502)'s, by Rumbledethumps: BSD-3-Clause (`images/BSD-3-Clause.txt`).
