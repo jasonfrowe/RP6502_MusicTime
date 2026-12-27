@@ -1,2 +1,10 @@
-This information is displayed with the HELP and INFO monitor commands.
-Please change it to suit your project.
+MusicTime plays OPL2 music from .vgm files, with a file browser.
+
+  MusicTime [-p] [-s] [folder or file.vgm]
+
+  -p  play the first track right away
+  -s  shuffle (-ps: play a random track)
+
+Arrows, Enter: choose    Space: pause      Left, Right: track
+Backspace: folder up     F, R: seek        L: loop   H: shuffle
+S: stop                  Q or Esc: quit

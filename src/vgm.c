@@ -1,401 +1,308 @@
 #include "vgm.h"
 
-#include <errno.h>
 #include <fcntl.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
-#include "constants.h"
+#include "clock.h"
 #include "opl.h"
 
-#define VGM_WAIT_60HZ 735u
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#endif
 
-static uint32_t read_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+vgm_t vgm;
+bool vgm_loop;
+
+static int fd = -1;
+static uint32_t data_at, loop_at;
+static bool waveforms;   // The OPL2 has them, its ancestors don't
+static bool waited;      // since the loop began, or it would never end
+static int32_t due;      // Samples to play yet; less than 0 while waiting for the next command
+static bool quiet;       // Paused
+static uint32_t target;  // Where seeking goes
+
+static uint8_t buffer[512]; // What one read() of the RIA can bring
+static const uint8_t *at, *end;
+
+#define MOST_COMMANDS 1500 // in one go, so that a file that's too much for the 6502 can't lock it up
+
+static uint8_t next(void) {
+    if (at == end) {
+        int n = vgm.ended ? 0 : read(fd, buffer, sizeof(buffer));
+        at = buffer;
+        if (n <= 0) {
+            // As if the file had an end command, over and over
+            vgm.ended = true;
+            buffer[0] = 0x66;
+            n = 1;
+        }
+        end = buffer + n;
+    }
+    return *at++;
 }
 
-static int fill_buffer(vgm_player_t *player) {
-    int got;
-    got = read(player->fd, player->buffer, sizeof(player->buffer));
-    if (got <= 0) {
-        return got;
-    }
-    player->buffer_pos = 0;
-    player->buffer_size = (uint16_t)got;
-    return got;
+static bool go_to(uint32_t offset) {
+    at = end = buffer;
+    return lseek(fd, (off_t)offset, SEEK_SET) >= 0;
 }
 
-static bool read_byte(vgm_player_t *player, uint8_t *out) {
-    if (player->buffer_pos >= player->buffer_size) {
-        int got = fill_buffer(player);
-        if (got <= 0) {
-            return false;
-        }
-    }
-
-    *out = player->buffer[player->buffer_pos++];
-    return true;
+static uint32_t next32(void) {
+    uint32_t v = next();
+    v |= (uint16_t)next() << 8;
+    v |= (uint32_t)next() << 16;
+    return v | (uint32_t)next() << 24;
 }
 
-static bool skip_bytes(vgm_player_t *player, uint32_t count) {
-    uint8_t b;
-    while (count > 0) {
-        if (!read_byte(player, &b)) {
-            return false;
+static void skip(uint32_t n) {
+    while (n && !vgm.ended) {
+        uint16_t here = end - at;
+        if (!here) {
+            next();
+            --n;
+        } else {
+            if (here > n) here = n;
+            at += here;
+            n -= here;
         }
-        --count;
-    }
-    return true;
-}
-
-static bool seek_data_start(vgm_player_t *player) {
-    if (lseek(player->fd, (long)player->data_offset, SEEK_SET) < 0) {
-        return false;
-    }
-    player->buffer_pos = 0;
-    player->buffer_size = 0;
-    player->wait_samples = 0;
-    player->sample_position = 0;
-    player->reached_end = false;
-    return true;
-}
-
-/* GD3 is a series of UTF-16 LE null-terminated strings.
- * We read the whole tag block into player->buffer (temporarily), then
- * extract field 0 (track title EN) and field 6 (author EN) as ASCII.
- * Called before seek_data_start so seek_data_start clobbers no GD3 state. */
-static void vgm_try_read_gd3(vgm_player_t *player) {
-    uint8_t hdr[12];
-    uint32_t data_len;
-    int got;
-    uint32_t i;
-    uint8_t field;
-    char *dest;
-    uint16_t dest_max;
-    uint16_t dest_pos;
-    uint8_t lo, hi;
-
-    player->gd3_title[0]  = '\0';
-    player->gd3_author[0] = '\0';
-
-    if (player->gd3_offset == 0) return;
-    if (lseek(player->fd, (long)player->gd3_offset, SEEK_SET) < 0) return;
-    if (read(player->fd, hdr, 12) != 12) return;
-    if (memcmp(hdr, "Gd3 ", 4) != 0) return;
-
-    data_len = read_u32_le(&hdr[8]);
-    if (data_len == 0) return;
-    if (data_len > (uint32_t)sizeof(player->buffer))
-        data_len = (uint32_t)sizeof(player->buffer);
-
-    got = read(player->fd, player->buffer, (int)data_len);
-    if (got <= 0) return;
-
-    /* Fields: 0=title EN, 1=title JP, 2=game EN, 3=game JP,
-     *         4=sys EN, 5=sys JP, 6=author EN  — stop after 6 */
-    field    = 0;
-    dest     = player->gd3_title;
-    dest_max = (uint16_t)sizeof(player->gd3_title);
-    dest_pos = 0;
-
-    for (i = 0; i + 1u < (uint32_t)got; i += 2u) {
-        lo = player->buffer[i];
-        hi = player->buffer[i + 1u];
-
-        if (lo == 0u && hi == 0u) {
-            if (dest != NULL)
-                dest[dest_pos] = '\0';
-            dest_pos = 0;
-            field++;
-            if (field > 6u) break;
-            switch (field) {
-            case 6:  dest = player->gd3_author;
-                     dest_max = (uint16_t)sizeof(player->gd3_author); break;
-            default: dest = NULL; dest_max = 0u; break;
-            }
-        } else if (dest != NULL && dest_pos < dest_max - 1u) {
-            dest[dest_pos++] = (hi == 0u && lo >= 0x20u) ? (char)lo : '?';
-        }
-    }
-    if (dest != NULL)
-        dest[dest_pos] = '\0';
-}
-
-bool vgm_open(vgm_player_t *player, const char *path, char *status_line, uint16_t status_size) {
-    uint8_t header[0x100];
-    int got;
-    uint32_t data_rel;
-    uint32_t loop_rel;
-
-    memset(player, 0, sizeof(*player));
-    player->fd = -1;
-    player->loop_enabled = false;
-
-    player->fd = open(path, O_RDONLY);
-    if (player->fd < 0) {
-        snprintf(status_line, status_size, "Open failed (%d)", errno);
-        return false;
-    }
-
-    got = read(player->fd, header, sizeof(header));
-    if (got < 0x40) {
-        snprintf(status_line, status_size, "VGM header too small");
-        vgm_close(player);
-        return false;
-    }
-
-    if (memcmp(header, "Vgm ", 4) != 0) {
-        snprintf(status_line, status_size, "Not a VGM file");
-        vgm_close(player);
-        return false;
-    }
-
-    /* VGM 1.51+ has chip clock fields. Offset 0x50 = YM3812 (OPL2) clock.
-     * If non-zero the file targets OPL2; if zero it was made for a different
-     * chip and we cannot play it. */
-    {
-        uint32_t version = read_u32_le(&header[0x08]);
-        if (version >= 0x151u && (uint16_t)got >= 0x54u) {
-            uint32_t ym3812_clk = read_u32_le(&header[0x50]);
-            if (ym3812_clk == 0u) {
-                const char *chip = "non-OPL2";
-                if ((uint16_t)got >= 0x60u && read_u32_le(&header[0x5C]) != 0u) {
-                    chip = "OPL3/YMF262";
-                } else if ((uint16_t)got >= 0x58u && read_u32_le(&header[0x54]) != 0u) {
-                    chip = "OPL/YM3526";
-                } else if ((uint16_t)got >= 0x5Cu && read_u32_le(&header[0x58]) != 0u) {
-                    chip = "Y8950";
-                } else if ((uint16_t)got >= 0x34u && read_u32_le(&header[0x30]) != 0u) {
-                    chip = "YM2151";
-                } else if ((uint16_t)got >= 0x30u && read_u32_le(&header[0x2C]) != 0u) {
-                    chip = "YM2612";
-                } else if ((uint16_t)got >= 0x14u && read_u32_le(&header[0x10]) != 0u) {
-                    chip = "YM2413";
-                }
-                snprintf(status_line, status_size, "Incompatible: %s", chip);
-                vgm_close(player);
-                return false;
-            }
-        }
-    }
-    data_rel = read_u32_le(&header[0x34]);
-    if (data_rel == 0) {
-        player->data_offset = 0x40;
-    } else {
-        player->data_offset = 0x34 + data_rel;
-    }
-
-    loop_rel = read_u32_le(&header[0x1C]);
-    if (loop_rel != 0) {
-        player->has_loop = true;
-        player->loop_offset = 0x1C + loop_rel;
-    }
-
-    player->total_samples = read_u32_le(&header[0x18]);
-
-    {
-        uint32_t gd3_rel = read_u32_le(&header[0x14]);
-        player->gd3_offset = (gd3_rel != 0u) ? (0x14u + gd3_rel) : 0u;
-    }
-    vgm_try_read_gd3(player);
-
-    if (!seek_data_start(player)) {
-        snprintf(status_line, status_size, "Seek failed (%d)", errno);
-        vgm_close(player);
-        return false;
-    }
-
-    snprintf(status_line, status_size, "Playing");
-    return true;
-}
-
-void vgm_close(vgm_player_t *player) {
-    if (player->fd >= 0) {
-        close(player->fd);
-        player->fd = -1;
-    }
-    player->buffer_pos = 0;
-    player->buffer_size = 0;
-    player->wait_samples = 0;
-    player->sample_position = 0;
-    player->reached_end = false;
-    player->gd3_title[0]  = '\0';
-    player->gd3_author[0] = '\0';
-}
-
-void vgm_reset_decoder(vgm_player_t *player) {
-    seek_data_start(player);
-}
-
-static bool parse_next_command(vgm_player_t *player, bool *track_ended, char *status_line, uint16_t status_size) {
-    uint8_t cmd;
-
-    if (!read_byte(player, &cmd)) {
-        *track_ended = true;
-        player->reached_end = true;
-        return false;
-    }
-
-    if (cmd >= 0x70 && cmd <= 0x7F) {
-        player->wait_samples = (uint32_t)((cmd & 0x0F) + 1u);
-        return true;
-    }
-
-    switch (cmd) {
-    case 0x5A: {
-        uint8_t reg;
-        uint8_t value;
-        if (!read_byte(player, &reg) || !read_byte(player, &value)) {
-            *track_ended = true;
-            player->reached_end = true;
-            return false;
-        }
-        opl_write(reg, value);
-        return true;
-    }
-    case 0x61: {
-        uint8_t lo;
-        uint8_t hi;
-        if (!read_byte(player, &lo) || !read_byte(player, &hi)) {
-            *track_ended = true;
-            player->reached_end = true;
-            return false;
-        }
-        player->wait_samples = (uint32_t)lo | ((uint32_t)hi << 8u);
-        return true;
-    }
-    case 0x62:
-        player->wait_samples = 735u;
-        return true;
-    case 0x63:
-        player->wait_samples = 882u;
-        return true;
-    case 0x66:
-        if (player->has_loop && player->loop_enabled) {
-            if (lseek(player->fd, (long)player->loop_offset, SEEK_SET) >= 0) {
-                player->buffer_pos = 0;
-                player->buffer_size = 0;
-                player->sample_position = 0;
-                return true;
-            }
-        }
-        *track_ended = true;
-        player->reached_end = true;
-        return false;
-    case 0x67: {
-        uint8_t marker;
-        uint8_t dtype;
-        uint8_t s0;
-        uint8_t s1;
-        uint8_t s2;
-        uint8_t s3;
-        uint32_t size;
-
-        if (!read_byte(player, &marker) || !read_byte(player, &dtype) || !read_byte(player, &s0) ||
-            !read_byte(player, &s1) || !read_byte(player, &s2) || !read_byte(player, &s3)) {
-            *track_ended = true;
-            player->reached_end = true;
-            return false;
-        }
-
-        if (marker != 0x66) {
-            snprintf(status_line, status_size, "Warning: malformed data block");
-            return true;
-        }
-
-        size = (uint32_t)s0 | ((uint32_t)s1 << 8u) | ((uint32_t)s2 << 16u) | ((uint32_t)s3 << 24u);
-        if (!skip_bytes(player, size)) {
-            *track_ended = true;
-            player->reached_end = true;
-            return false;
-        }
-        return true;
-    }
-    case 0x4F:
-    case 0x50:
-        return skip_bytes(player, 1);
-    case 0x51:
-    case 0x52:
-    case 0x53:
-    case 0x54:
-    case 0x55:
-    case 0x58:
-    case 0x59:
-        return skip_bytes(player, 2);
-    case 0xE0:
-        return skip_bytes(player, 4);
-    default:
-        snprintf(status_line, status_size, "Warning: unsupported cmd 0x%02X", cmd);
-        return true;
     }
 }
 
-void vgm_update(vgm_player_t *player,
-                uint32_t sample_budget,
-                bool *track_ended,
-                char *status_line,
-                uint16_t status_size) {
-    *track_ended = false;
+// ---- The header and the tag ----
 
-    if (player->fd < 0 || player->reached_end) {
+static char ascii(uint8_t low, uint8_t high) {
+    static const char letters[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+    if (!high) {
+        if (low >= 0xC0) return letters[low - 0xC0];
+        if (low >= 32 && low < 127) return low;
+        if (low == '\n' || low == '\r' || low == 0xA0) return ' ';
+    } else if (high == 0x20) {
+        if (low == 0x18 || low == 0x19) return '\'';
+        if (low == 0x1C || low == 0x1D) return '"';
+        if (low == 0x13 || low == 0x14) return '-';
+    }
+    return '?';
+}
+
+// Reads one string, all of it, and keeps what fits
+static void tag_string(char *to, uint8_t size) {
+    uint8_t n = 0;
+    while (!vgm.ended) {
+        uint8_t low = next(), high = next();
+        if (!(low | high)) break;
+        if (n + 1 < size) to[n++] = ascii(low, high);
+    }
+    while (n && to[n - 1] == ' ') --n;
+    if (size) to[n] = '\0';
+}
+
+static void read_tag(uint32_t offset) {
+    static char author[72], game[72], date[16];
+    const char *info[3] = {game, date, author};
+    if (!offset || !go_to(offset)) return;
+    if (next32() != 0x20336447) { // "Gd3 "
+        vgm.ended = false;
         return;
     }
+    skip(8);
+    tag_string(vgm.title, sizeof(vgm.title));
+    tag_string(NULL, 0); // The same in Japanese, and so on
+    tag_string(game, sizeof(game));
+    tag_string(NULL, 0);
+    tag_string(NULL, 0);
+    tag_string(NULL, 0);
+    tag_string(author, sizeof(author));
+    tag_string(NULL, 0);
+    tag_string(date, sizeof(date));
+    vgm.ended = false;
 
-    while (sample_budget > 0 && !player->reached_end) {
-        if (player->wait_samples > 0) {
-            uint32_t step = player->wait_samples;
-            if (step > sample_budget) {
-                step = sample_budget;
-            }
-            player->wait_samples -= step;
-            sample_budget -= step;
-            player->sample_position += step;
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < 3; ++i) {
+        if (!info[i][0]) continue;
+        if (n && n + 4 < (uint8_t)sizeof(vgm.info)) {
+            memcpy(vgm.info + n, " \xFA ", 3); // A dot in the middle
+            n += 3;
+        }
+        for (const char *s = info[i]; *s && n + 1 < (uint8_t)sizeof(vgm.info); ++s) vgm.info[n++] = *s;
+    }
+    vgm.info[n] = '\0';
+}
+
+static uint32_t field32(uint8_t offset) {
+    return *(const uint32_t *)(buffer + offset);
+}
+
+const char *vgm_open(const char *path) {
+    uint32_t tag, loop_length;
+    bool ym3812, others;
+
+    vgm_close();
+    memset(&vgm, 0, sizeof(vgm));
+    fd = open(path, O_RDONLY);
+    if (fd < 0) return "Can't open the file";
+    int n = read(fd, buffer, 0x100);
+    if (n < 0x40 || memcmp(buffer, "Vgm ", 4) != 0) {
+        const char *why = n > 1 && buffer[0] == 0x1F && buffer[1] == 0x8B
+            ? "Compressed: unpack it with gunzip first" : "Not a VGM file";
+        vgm_close();
+        return why;
+    }
+    memset(buffer + n, 0, 0x100 - n);
+
+    data_at = field32(0x34);
+    data_at = data_at ? data_at + 0x34 : 0x40;
+    // Fields that the header is too short for are data already
+    if (data_at < 0x100) memset(buffer + (uint8_t)data_at, 0, 0x100 - (uint8_t)data_at);
+
+    // The YM3526 and the Y8950 are an OPL2 with fewer waveforms. Clocks are only there since 1.51.
+    ym3812 = field32(0x50) || field32(8) < 0x151;
+    others = field32(0x54) || field32(0x58);
+    if (!ym3812 && !others) {
+        const char *why = field32(0x5C) ? "Made for an OPL3, not an OPL2"
+            : field32(0x2C) ? "Made for a YM2612, not an OPL2"
+            : field32(0x10) ? "Made for a YM2413, not an OPL2" : "Not made for an OPL2";
+        vgm_close();
+        return why;
+    }
+
+    vgm.total = field32(0x18);
+    loop_at = field32(0x1C);
+    loop_length = field32(0x20);
+    if (loop_at) {
+        loop_at += 0x1C;
+        vgm.has_loop = true;
+        vgm.loop_start = loop_length < vgm.total ? vgm.total - loop_length : 0;
+    }
+    tag = field32(0x14);
+    vgm.open = true;
+    read_tag(tag ? tag + 0x14 : 0);
+    if (!go_to(data_at)) {
+        vgm_close();
+        return "Can't read the file";
+    }
+    due = 0;
+    waited = quiet = false;
+    waveforms = ym3812;
+    opl_reset(waveforms);
+    clock_wait_ms(5); // The last notes fade
+    opl_mute(false);
+    clock_reset();
+    return NULL;
+}
+
+void vgm_close(void) {
+    if (fd >= 0) close(fd);
+    fd = -1;
+    vgm.open = false;
+    vgm.seeking = false;
+    opl_mute(true);
+}
+
+// ---- Playing ----
+
+static void at_end(void) {
+    if (vgm.has_loop && vgm_loop && waited && !vgm.ended && !vgm.seeking && go_to(loop_at)) {
+        vgm.position = vgm.loop_start;
+        waited = false;
+    } else {
+        vgm.ended = true;
+    }
+}
+
+// Bytes after each command that isn't for us, by its high four bits
+static const uint8_t extra[16] = {0, 0, 0, 1, 2, 2, 0, 0, 0, 0, 2, 2, 3, 3, 4, 4};
+
+static void other_command(uint8_t c) {
+    if (c == 0x67) { // Data for some other chip
+        skip(2);
+        skip(next32() & 0x7FFFFFFF);
+    } else if (c == 0x68) {
+        skip(11);
+    } else if (c >= 0x90 && c <= 0x95) {
+        static const uint8_t stream[6] = {4, 4, 5, 10, 1, 4};
+        skip(stream[c - 0x90]);
+    } else if (c == 0x4F || c == 0x50) {
+        next();
+    } else {
+        skip(extra[c >> 4]);
+    }
+}
+
+static void play(uint16_t most) {
+    while (due > 0 && !vgm.ended && most--) {
+        uint8_t c = next();
+        uint16_t wait;
+        if (c >= 0x5A && c <= 0x5C) {
+            uint8_t reg = next(), value = next();
+            if (!vgm.ended) opl_write(reg, value);
             continue;
         }
-
-        if (!parse_next_command(player, track_ended, status_line, status_size)) {
-            break;
+        if (c >> 4 == 7) {
+            wait = (c & 15) + 1;
+        } else if (c == 0x61) {
+            wait = next();
+            wait |= (uint16_t)next() << 8;
+        } else if (c == 0x62) {
+            wait = 735;
+        } else if (c == 0x63) {
+            wait = 882;
+        } else if (c == 0x66) {
+            at_end();
+            continue;
+        } else if (c >> 4 == 8) { // A YM2612's sample, and a wait
+            wait = c & 15;
+        } else {
+            other_command(c);
+            continue;
         }
+        if (wait) waited = true;
+        due -= wait;
+        vgm.position += wait;
     }
 }
 
-void vgm_seek_seconds(vgm_player_t *player, int delta_seconds, char *status_line, uint16_t status_size) {
-    uint32_t target;
+void vgm_seek(uint32_t position) {
+    if (!vgm.open) return;
+    if (vgm.total && position > vgm.total) position = vgm.total;
+    opl_mute(true);
+    if (position < vgm.position) {
+        // Only the start is known, so play it all again, without a sound
+        if (!go_to(data_at)) return;
+        vgm.position = 0;
+        vgm.ended = false;
+        waited = false;
+        opl_reset(waveforms);
+    }
+    due = 0;
+    target = position;
+    vgm.seeking = true;
+}
 
-    if (player->fd < 0) {
-        snprintf(status_line, status_size, "No track loaded");
+uint32_t vgm_heard(void) {
+    return due < 0 ? vgm.position + due : vgm.position;
+}
+
+void vgm_silence(bool now_quiet) {
+    quiet = now_quiet;
+    if (!vgm.seeking) opl_mute(quiet);
+}
+
+void vgm_run(uint16_t samples) {
+    if (!vgm.open || vgm.ended) return;
+    if (vgm.seeking) {
+        if (vgm.position < target) {
+            due = target - vgm.position;
+            play(MOST_COMMANDS / 3);
+        }
+        if (vgm.position >= target || vgm.ended) {
+            due = -(int32_t)(vgm.position - target);
+            vgm.seeking = false;
+            opl_mute(quiet);
+        }
         return;
     }
-
-    if (delta_seconds < 0) {
-        uint32_t back = (uint32_t)(-delta_seconds) * 44100u;
-        target = player->sample_position > back ? player->sample_position - back : 0;
-    } else {
-        target = player->sample_position + ((uint32_t)delta_seconds * 44100u);
-        if (player->total_samples > 0 && target > player->total_samples) {
-            target = player->total_samples;
-        }
-    }
-
-    vgm_reset_decoder(player);
-    opl_init();
-
-    while (player->sample_position < target && !player->reached_end) {
-        bool ended = false;
-        vgm_update(player, 4096u, &ended, status_line, status_size);
-        if (ended) {
-            break;
-        }
-    }
-
-    snprintf(status_line, status_size, "Seeked to %lus", (unsigned long)(player->sample_position / 44100u));
-}
-
-uint32_t vgm_position_ms(const vgm_player_t *player) {
-    uint32_t secs = player->sample_position / 44100u;
-    uint32_t rem = player->sample_position % 44100u;
-    return (secs * 1000u) + ((rem * 1000u) / 44100u);
+    due += samples;
+    if (due > 22050) due = 22050; // Behind by so much that it's better to go on from here
+    play(MOST_COMMANDS);
 }

@@ -4,29 +4,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "browser.h"
+#include "input.h"
 
-typedef enum {
-    UI_PLAYBACK_STOPPED = 0,
-    UI_PLAYBACK_PLAYING,
-    UI_PLAYBACK_PAUSED
-} ui_playback_state_t;
-
+// These only note what has to be drawn. ui_draw() does it, a piece at a time, so that the music never waits.
 void ui_init(void);
-void ui_clear(void);
-void ui_draw_frame(void);
-void ui_render_browser(const browser_state_t *browser, bool browser_focus);
-void ui_render_browser_selection(const browser_state_t *browser, bool browser_focus, uint16_t old_selected);
-void ui_render_playback(const char *active_file,
-                        ui_playback_state_t playback_state,
-                        uint32_t position_ms,
-                        bool loop_enabled,
-                        bool shuffle_enabled,
-                        bool has_loop,
-                        const char *status_line,
-                        const char *meta_title,
-                        const char *meta_author);
-void ui_render_position(uint32_t position_ms);
-void ui_render_vu_meters(const uint8_t *peaks);
+void ui_track(void);                          // Another track, or its state
+void ui_state(void);                          // Playing or not, loop, shuffle
+void ui_say(const char *what, bool wrong);    // "": the usual line. The text must be a constant
+void ui_folder(const char *at);               // Another folder is on the screen, with the cursor on that name or on top
+void ui_browse(action_t action);              // Moves the cursor
+uint16_t ui_cursor(void);
+
+void ui_frame(uint8_t frames);                // Once a frame, right after vsync
+bool ui_draw(void);                           // One piece; false if there was nothing to do
 
 #endif

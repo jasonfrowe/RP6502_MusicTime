@@ -1,172 +1,180 @@
 #include "opl.h"
 
-#include <rp6502.h>
+#include <string.h>
 
-#include "constants.h"
+#include "xram.h"
 
-static bool g_opl_muted = false;
-static uint8_t g_opl_shadow[256];
-static uint8_t g_ch_peaks[9];
+#define KEY_ON 0x20
+#define DRUMS  0x20
+#define LAST   0xF5
 
-/*
- * Carrier total-level register addresses for OPL2 channels 0-8.
- * OPL2 operator slots are arranged in rows of 3; the carrier is the
- * second operator in each channel pair (slot offset +3 within the row).
- * TL register = 0x40 + slot_offset.
- */
-static const uint8_t k_carrier_tl[9] = {
-    0x43, 0x44, 0x45,   /* channels 0-2 */
-    0x4B, 0x4C, 0x4D,   /* channels 3-5 */
-    0x53, 0x54, 0x55,   /* channels 6-8 */
-};
+static uint8_t wanted[256]; // The registers as the music has them
+static uint8_t chip[256];   // and as they are, which differs while it's muted
+static bool muted;
 
-static uint8_t carrier_level_for_channel(uint8_t ch) {
-    uint8_t attn = g_opl_shadow[k_carrier_tl[ch]] & 0x3Fu;
-    return (attn > 62u) ? 0u : (uint8_t)(63u - attn);
-}
+voice_t voices[VOICES];
+bool opl_drums;
 
-static void trigger_peak_for_channel(uint8_t ch) {
-    uint8_t level = carrier_level_for_channel(ch);
-    if (level < 8u) {
-        level = 8u;
-    }
-    if (level > g_ch_peaks[ch]) {
-        g_ch_peaks[ch] = level;
-    }
-}
+static bool struck[VOICES];    // since the last frame
+static uint16_t envelope[VOICES]; // The level in 8.8
+static uint16_t pitch_seen[VOICES];
 
-static void opl_hw_write(uint8_t reg, uint8_t value) {
+static const uint8_t modulator[VOICES] = {0x00, 0x01, 0x02, 0x08, 0x09, 0x0A, 0x10, 0x11, 0x12};
+
+static void send(uint8_t reg, uint8_t value) {
+    // A write takes the OPL2 27 us, and only 256 can wait. Many aren't needed.
+    if (chip[reg] == value) return;
+    chip[reg] = value;
 #ifdef USE_NATIVE_OPL2
-    RIA.addr1 = OPL_XRAM_ADDR + reg;
+    RIA.addr1 = XRAM_OPL + reg;
     RIA.rw1 = value;
 #else
-    RIA.addr1 = OPL_XRAM_ADDR;
+    RIA.addr1 = XRAM_FPGA_OPL;
     RIA.step1 = 1;
     RIA.rw1 = reg;
     RIA.rw1 = value;
 #endif
 }
 
-void opl_config(uint8_t enable, uint16_t addr) {
-#ifdef USE_NATIVE_OPL2
-    (void)enable;
-    xreg(0, 1, 0x01, addr);
-#else
-    xregn(2, 0, 0, 2, enable, addr);
-#endif
-}
-
 void opl_write(uint8_t reg, uint8_t value) {
-    uint8_t old_value = g_opl_shadow[reg];
-
-    /*
-     * Meter pulse on note trigger: when key-on transitions 0 -> 1 on B0-B8.
-     * This avoids a constantly-lit meter on sustained notes and gives
-     * a more dynamic eye-candy effect.
-     */
-    if (reg >= 0xB0u && reg <= 0xB8u) {
-        bool old_key_on = ((old_value >> 5u) & 1u) != 0u;
-        bool new_key_on = ((value >> 5u) & 1u) != 0u;
-        if (!old_key_on && new_key_on) {
-            uint8_t ch = (uint8_t)(reg - 0xB0u);
-            trigger_peak_for_channel(ch);
-        }
-    }
-
-    /*
-     * Rhythm mode drums are triggered via 0xBD bits, not B0-B8 key-on.
-     * Map drum edges to channels 6-8 meters:
-     *   BD -> ch6, (SD or HH) -> ch7, (TOM or TC) -> ch8.
-     */
-    if (reg == 0xBDu) {
-        bool old_rhythm = ((old_value >> 5u) & 1u) != 0u;
-        bool new_rhythm = ((value >> 5u) & 1u) != 0u;
-        uint8_t rising = (uint8_t)(value & (uint8_t)~old_value);
-
-        if (new_rhythm) {
-            if ((rising & 0x10u) != 0u || (!old_rhythm && (value & 0x10u) != 0u)) {
-                trigger_peak_for_channel(6u);
-            }
-            if ((rising & 0x08u) != 0u || (rising & 0x01u) != 0u ||
-                (!old_rhythm && (((value & 0x08u) != 0u) || ((value & 0x01u) != 0u)))) {
-                trigger_peak_for_channel(7u);
-            }
-            if ((rising & 0x04u) != 0u || (rising & 0x02u) != 0u ||
-                (!old_rhythm && (((value & 0x04u) != 0u) || ((value & 0x02u) != 0u)))) {
-                trigger_peak_for_channel(8u);
+    // No timers, and nothing of the Y8950's own
+    if (reg > LAST || (reg < 0x20 && reg != 0x01 && reg != 0x08)) return;
+    if (!muted) {
+        if (reg >= 0xB0) {
+            uint8_t begun = value & ~wanted[reg];
+            if (reg <= 0xB8) {
+                if (begun & KEY_ON) struck[reg - 0xB0] = true;
+            } else if (reg == 0xBD && value & DRUMS) {
+                if (begun & 0x10) struck[6] = true;
+                if (begun & 0x09) struck[7] = true; // Snare and hi-hat
+                if (begun & 0x06) struck[8] = true; // Tom and cymbal
             }
         }
+        send(reg, value);
     }
-
-    g_opl_shadow[reg] = value;
-    if (!g_opl_muted) {
-        opl_hw_write(reg, value);
-    }
+    wanted[reg] = value;
 }
 
-void opl_all_notes_off(void) {
-    uint8_t ch;
-    for (ch = 0; ch < 9; ++ch) {
-        opl_write((uint8_t)(0xB0 + ch), 0x00);
+static void silence(void) {
+    // With the fastest release: with a slow one a note would go on under the registers of the next piece
+    for (uint8_t v = 0; v < VOICES; ++v) {
+        uint8_t op = 0x80 + modulator[v];
+        send(op, chip[op] | 15);
+        send(op + 3, chip[op + 3] | 15);
+        send(0xB0 + v, chip[0xB0 + v] & ~KEY_ON);
     }
+    send(0xBD, chip[0xBD] & 0xE0);
 }
 
-void opl_set_muted(bool muted) {
-    uint8_t ch;
-    uint16_t reg;
-
-    if (g_opl_muted == muted) {
+void opl_mute(bool mute) {
+    if (mute == muted) return;
+    muted = mute;
+    if (mute) {
+        silence();
         return;
     }
-
-    g_opl_muted = muted;
-
-    if (g_opl_muted) {
-        for (ch = 0; ch < 9; ++ch) {
-            opl_hw_write((uint8_t)(0xB0 + ch), 0x00);
-        }
-        return;
-    }
-
-    for (reg = 1; reg <= 0xF5; ++reg) {
-        opl_hw_write((uint8_t)reg, g_opl_shadow[(uint8_t)reg]);
-    }
+    // The keys come last in the registers, but for the drums', which wait for the waveforms
+    for (uint8_t reg = 1; reg <= LAST; ++reg)
+        if (reg != 0xBD) send(reg, wanted[reg]);
+    send(0xBD, wanted[0xBD]);
 }
 
-bool opl_is_muted(void) {
-    return g_opl_muted;
-}
-
-void opl_decay_peaks(void) {
-    uint8_t ch;
-    for (ch = 0u; ch < 9u; ++ch) {
-        /* Natural falloff; peaks are injected only on key-on edges in opl_write(). */
-        if (g_ch_peaks[ch] > 1u) {
-            g_ch_peaks[ch] = (uint8_t)(g_ch_peaks[ch] - 2u);
-        } else {
-            g_ch_peaks[ch] = 0u;
-        }
-    }
-}
-
-const uint8_t *opl_peaks(void) {
-    return g_ch_peaks;
+void opl_reset(bool waveforms) {
+    memset(wanted, 0, sizeof(wanted));
+    memset(struck, 0, sizeof(struck));
+    if (waveforms) wanted[0x01] = 0x20;
 }
 
 void opl_init(void) {
-    uint16_t reg;
-    uint8_t ch;
+#ifdef USE_NATIVE_OPL2
+    xram0_set(XRAM_OPL, 0, 256);
+    xreg(0, 1, 0x01, XRAM_OPL);
+#else
+    xreg(2, 0, 0, 1, XRAM_FPGA_OPL);
+#endif
+    memset(chip, 0xFF, sizeof(chip));
+    muted = true;
+    opl_reset(false);
+    for (uint8_t reg = 1; reg <= LAST; ++reg) send(reg, 0);
+}
 
-    opl_all_notes_off();
+// ---- For the screen ----
 
-    for (reg = 1; reg <= 0xF5; ++reg) {
-        opl_write((uint8_t)reg, 0x00);
+// How far the level falls in a frame, by the rate. The chip's envelope falls 96 dB in 39.3 s at 1, in half
+// of that at 2, and so on. This is four times slower, as most of it would be too short to see.
+static const uint16_t fall[16] = {0, 4, 7, 14, 28, 56, 111, 222, 444, 888, 1776, 3552, 7104, 14208, 16384, 16384};
+
+// In semitones
+static const int8_t multiple[16] = {-12, 0, 12, 19, 24, 28, 31, 34, 36, 38, 40, 40, 43, 43, 47, 47};
+
+static uint8_t note_of(uint8_t v) {
+    // The F-numbers in 512-1023 where the next note begins, after G
+    static const uint16_t next[12] = {532, 564, 597, 633, 670, 710, 752, 797, 845, 895, 948, 1004};
+    uint8_t b = wanted[0xB0 + v];
+    uint16_t f = (uint16_t)(b & 3) << 8 | wanted[0xA0 + v];
+    int16_t note = 19 + 12 * (b >> 2 & 7);
+    if (!f) return 0;
+    while (f < 512) {
+        f <<= 1;
+        note -= 12;
     }
+    for (uint8_t i = 0; i < 12 && f >= next[i]; ++i) ++note;
 
-    for (ch = 0u; ch < 9u; ++ch) {
-        g_ch_peaks[ch] = 0u;
+    // What's heard is mostly the lower of the two operators
+    uint8_t op = 0x20 + modulator[v];
+    int8_t m = multiple[wanted[op] & 15], c = multiple[wanted[op + 3] & 15];
+    note += m < c ? m : c;
+    return note < 0 ? 0 : note > 127 ? 127 : note;
+}
+
+static uint8_t loudness(uint8_t v, bool either) {
+    uint8_t op = 0x40 + modulator[v];
+    uint8_t c = wanted[op + 3] & 63, m = wanted[op] & 63;
+    return 63 - (either && m < c ? m : c);
+}
+
+void opl_watch(uint8_t frames) {
+    static const uint8_t drum_keys[3] = {0x10, 0x09, 0x06};
+    uint8_t bd = wanted[0xBD];
+    opl_drums = bd & DRUMS;
+    if (frames > 4) frames = 4;
+    for (uint8_t v = 0; v < VOICES; ++v) {
+        uint8_t op = 3 + modulator[v];
+        bool drum = opl_drums && v >= 6;
+        bool on = !muted && (wanted[0xB0 + v] & KEY_ON || (drum && bd & drum_keys[v - 6]));
+        uint16_t level = envelope[v];
+        voices[v].struck = struck[v];
+        if (struck[v]) {
+            struck[v] = false;
+            level = (uint16_t)loudness(v, (drum && v > 6) || wanted[0xC0 + v] & 1) << 8;
+        } else if (level < 256) {
+            // Not `if (level)`: llvm-mos gets that wrong here. See tools/check_flags.py
+            level = 0;
+        } else {
+            uint8_t sustain = wanted[0x80 + op];
+            uint16_t by = fall[sustain & 15], stop = 0;
+            if (on) {
+                uint8_t held = loudness(v, false), down = sustain >> 2 & 0x3C;
+                uint16_t floor = held > down ? (uint16_t)(held - down) << 8 : 0;
+                if (level > floor) {
+                    by = fall[wanted[0x60 + op] & 15];
+                    stop = floor;
+                } else if (wanted[0x20 + op] & 0x20) {
+                    by = 0;
+                }
+            } else if (by < 256) {
+                by = 256; // Rate 0 rings forever: not on the screen
+            }
+            for (uint8_t i = frames; i; --i) level = level > by && level - by > stop ? level - by : stop;
+        }
+        envelope[v] = level;
+        voices[v].level = level >> 8;
+        if (level >= 256) {
+            uint16_t pitch = (uint16_t)wanted[0xB0 + v] << 8 | wanted[0xA0 + v];
+            if (voices[v].struck || pitch != pitch_seen[v]) {
+                pitch_seen[v] = pitch;
+                voices[v].note = note_of(v);
+            }
+        }
     }
-
-    opl_write(0x01, 0x20);
-    opl_write(0xBD, 0x00);
 }

@@ -2,7 +2,9 @@ __pycache__
 /.rp6502
 /build
 /Music
-CMakeUserPresets.json
+/CMakeUserPresets.json
+/tools/rp6502-*
+/tools/msbasic-*
 .vscode/c_cpp_properties.json
-.vscode/settings.json
+.cache
 .DS_Store
