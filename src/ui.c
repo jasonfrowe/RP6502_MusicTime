@@ -43,6 +43,17 @@ static bool is_playing(uint16_t i) {
     return folder_type(i) == ENTRY_TRACK && strcmp(folder_name(i), player.name) == 0;
 }
 
+// ---- The menu, over the list ----
+
+#define MENU_ROW   3 // In the list's rows
+#define MENU_X     14
+#define MENU_WIDTH 26
+static const char *const menu_text[] = {"RESUME", "STOP", "LOOP", "SHUFFLE", "QUIT"};
+static const uint8_t menu_does[] = {ACTION_NONE, ACTION_STOP, ACTION_LOOP, ACTION_SHUFFLE, ACTION_QUIT};
+#define MENU_LINES (sizeof(menu_does) / sizeof(menu_does[0]))
+
+static uint8_t menu; // 0: it's closed; else the line, from 1
+
 // ---- What changes ----
 
 static void center(void) {
@@ -90,6 +101,28 @@ void ui_browse(action_t action) {
     }
     if (to > last) to = last;
     if (to != cursor) see(to);
+}
+
+action_t ui_menu(action_t action) {
+    action_t does = ACTION_NONE;
+    if (!menu) {
+        if (action != ACTION_MENU) return action;
+        menu = 1;
+    } else if (action == ACTION_UP) {
+        menu = menu > 1 ? menu - 1 : MENU_LINES;
+    } else if (action == ACTION_DOWN) {
+        menu = menu < MENU_LINES ? menu + 1 : 1;
+    } else if (action == ACTION_SELECT) {
+        does = menu_does[menu - 1];
+        if (does != ACTION_LOOP && does != ACTION_SHUFFLE) menu = 0; // It stays open to show those
+    } else if (action == ACTION_MENU || action == ACTION_PARENT) {
+        menu = 0;
+    } else {
+        // The rest works as ever, but for what moves the cursor
+        return action == ACTION_PAGE_UP || action == ACTION_PAGE_DOWN || action == ACTION_FIRST || action == ACTION_LAST ? ACTION_NONE : action;
+    }
+    rows |= ((1u << (MENU_LINES + 2)) - 1) << MENU_ROW;
+    return does;
 }
 
 uint16_t ui_cursor(void) {
@@ -275,6 +308,17 @@ static void draw_row(uint8_t r) {
     } else if (r == 1 && folder_count < 2) {
         text_put(4, "No .vgm files here", LIST_WIDTH - 6, DIM);
     }
+    if (menu && r >= MENU_ROW && r < MENU_ROW + MENU_LINES + 2) {
+        uint8_t n = r - MENU_ROW; // The first and the last are margins
+        for (uint8_t x = MENU_X; x < MENU_X + MENU_WIDTH; ++x) text_char(x, ' ', PLAIN);
+        text_back(MENU_X, MENU_WIDTH, n == menu ? ACCENT : PANEL);
+        if (n && n <= MENU_LINES) {
+            uint8_t color = n == menu ? BACK : PLAIN, does = menu_does[n - 1];
+            text_put(MENU_X + 3, menu_text[n - 1], MENU_WIDTH - 4, color);
+            if (does == ACTION_LOOP) text_put(MENU_X + 20, vgm_loop ? "ON" : "OFF", 3, color);
+            if (does == ACTION_SHUFFLE) text_put(MENU_X + 20, player.shuffled ? "ON" : "OFF", 3, color);
+        }
+    }
     text_show(ROW_LIST + 1 + r, 0, LIST_WIDTH - 1);
 }
 
@@ -301,7 +345,7 @@ static void draw_panel(uint8_t r) {
 static void draw_foot(void) {
     text_begin(DIM, PANEL);
     if (said[0]) text_put(1, said, COLS - 2, said_wrong ? VOICE_1 : BRIGHT);
-    else text_put(1, "Arrows, PgUp, PgDn, Home, End: move in the list          Q or Esc: quit", COLS - 2, DIM);
+    else text_put(1, "Arrows, PgUp, PgDn, Home, End: move in the list            Esc: the menu", COLS - 2, DIM);
     text_show(ROW_FOOT, 0, COLS);
 }
 

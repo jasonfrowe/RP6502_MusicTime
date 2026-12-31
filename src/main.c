@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
         ui_frame(frames);
         player_poll();
 
-        action_t action = input_read(frames);
+        action_t action = ui_menu(input_read(frames));
         switch (action) {
         case ACTION_NONE: break;
         case ACTION_SELECT: select(); break;

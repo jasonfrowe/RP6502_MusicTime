@@ -23,7 +23,7 @@ typedef struct {
 } control_t;
 
 static const control_t controls[] = {
-    {KEY(HID_KEY_ESCAPE), ACTION_QUIT, ACTION_QUIT, 0},
+    {KEY(HID_KEY_ESCAPE), ACTION_MENU, ACTION_MENU, 0},
     {KEY(HID_KEY_Q), ACTION_QUIT, ACTION_QUIT, 0},
     {KEY(HID_KEY_ARROW_UP), ACTION_UP, ACTION_PAGE_UP, 4},
     {KEY(HID_KEY_ARROW_DOWN), ACTION_DOWN, ACTION_PAGE_DOWN, 4},
@@ -47,15 +47,13 @@ static const control_t controls[] = {
     {PAD(0, 0x08), ACTION_NEXT, ACTION_NEXT, 0},
     {PAD(2, 0x01), ACTION_SELECT, ACTION_SELECT, 0},      // A
     {PAD(2, 0x02), ACTION_PARENT, ACTION_PARENT, 0},      // B
-    {PAD(2, 0x08), ACTION_LOOP, ACTION_LOOP, 0},          // X
+    {PAD(2, 0x08), ACTION_PAUSE, ACTION_PAUSE, 0},        // X
     {PAD(2, 0x10), ACTION_SHUFFLE, ACTION_SHUFFLE, 0},    // Y
     {PAD(2, 0x40), ACTION_REWIND, ACTION_REWIND, 12},     // L1
     {PAD(2, 0x80), ACTION_FORWARD, ACTION_FORWARD, 12},   // R1
     {PAD(3, 0x01), ACTION_PAGE_UP, ACTION_PAGE_UP, 8},    // L2
     {PAD(3, 0x02), ACTION_PAGE_DOWN, ACTION_PAGE_DOWN, 8}, // R2
-    {PAD(3, 0x04), ACTION_STOP, ACTION_STOP, 0},          // Select
-    {PAD(3, 0x08), ACTION_PAUSE, ACTION_PAUSE, 0},        // Start
-    {PAD(3, 0x10), ACTION_QUIT, ACTION_QUIT, 0},          // Home
+    {PAD(3, 0x08), ACTION_MENU, ACTION_MENU, 0},          // Start
 };
 #define CONTROLS (sizeof(controls) / sizeof(controls[0]))
 

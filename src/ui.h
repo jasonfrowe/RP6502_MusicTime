@@ -12,6 +12,7 @@ void ui_track(void);                          // Another track, or its state
 void ui_state(void);                          // Playing or not, loop, shuffle
 void ui_say(const char *what, bool wrong);    // "": the usual line. The text must be a constant
 void ui_folder(const char *at);               // Another folder is on the screen, with the cursor on that name or on top
+action_t ui_menu(action_t action); // Gives the menu its keys. Returns what's left to do
 void ui_browse(action_t action);              // Moves the cursor
 uint16_t ui_cursor(void);
 

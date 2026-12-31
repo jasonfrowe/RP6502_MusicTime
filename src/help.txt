@@ -7,4 +7,7 @@ MusicTime plays OPL2 music from .vgm files, with a file browser.
 
 Arrows, Enter: choose    Space: pause      Left, Right: track
 Backspace: folder up     F, R: seek        L: loop   H: shuffle
-S: stop                  Q or Esc: quit
+S: stop                  Esc: menu, with QUIT   Q: quit
+
+Gamepad: A chooses, B folder up, X pause, Y shuffle,
+LB and RB seek, LT and RT page, Start the menu

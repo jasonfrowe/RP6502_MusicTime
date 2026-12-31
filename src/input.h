@@ -21,6 +21,7 @@ typedef enum {
     ACTION_REWIND,
     ACTION_LOOP,
     ACTION_SHUFFLE,
+    ACTION_MENU,
     ACTION_QUIT,
 } action_t;
 

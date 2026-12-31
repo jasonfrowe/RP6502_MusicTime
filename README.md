@@ -20,14 +20,15 @@ on a piano as they sound.
 | Home, End | | First, last |
 | Enter | A | Play the track, open the folder |
 | Backspace | B | The folder above |
-| Space | Start | Pause, go on. After a stop: play again |
+| Space | X | Pause, go on. After a stop: play again |
 | Left | D-pad left | To the track's start; within its first 2 seconds, to the track before |
 | Right | D-pad right | The next track |
 | F, R | R1, L1 | Forward, back by 5 seconds. Hold to repeat |
-| L | X | Loop: a track with a loop point repeats from there, for ever |
+| L | the menu | Loop: a track with a loop point repeats from there, for ever |
 | H | Y | Shuffle: each track once before any comes again |
-| S | Select | Stop |
-| Q, Esc | Home | Quit |
+| S | the menu | Stop |
+| Esc | Start | The menu: stop, loop, shuffle and quit. The music goes on |
+| Q | | Quit at once |
 
 `LOOP` at the top is dim while it's on for a track that has no loop point.
 
